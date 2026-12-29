@@ -202,7 +202,8 @@ constexpr size_t kThumbSelected    = 0x30;  // uint8_t (1 = selected, 0 = normal
 constexpr int kRow          = 5;
 constexpr int kLevelLimit   = 300;
 constexpr int kAwakenLimit  = 100;
-constexpr int kKindCount    = 4;
+constexpr int kSkillLimit   = 100;
+constexpr int kKindCount    = 5;
 constexpr int kStatusUnits  = 3;
 constexpr int kStatusItems  = 5;
 constexpr int kOkButtonId   = 0x65;
@@ -210,11 +211,12 @@ constexpr float kCaptionW   = 196.0f;
 static float g_btn_y        = 212.0f;
 static float g_bar_top      = 262.0f;
 
-enum Kind { kMerge = 0, kLevel = 1, kSell = 2, kAwaken = 3 };
+enum Kind { kMerge = 0, kLevel = 1, kSell = 2, kAwaken = 3, kSkill = 4 };
 
 static inline size_t SelectionLimitFor(int kind, size_t listSize) {
     if (kind == kLevel)  return std::min<size_t>(listSize, kLevelLimit);
     if (kind == kAwaken) return std::min<size_t>(listSize, kAwakenLimit);
+    if (kind == kSkill)  return std::min<size_t>(listSize, kSkillLimit);
     return listSize;
 }
 
@@ -366,6 +368,7 @@ static bool g_apply_lists_pending = false;
 static bool g_delta_busy = false;
 static bool g_items_refresh_only = false;
 static bool g_awaken_supported = true;
+static bool g_skill_supported = true;
 static double g_reload_start_ts = 0.0;
 static bool g_long_pressed = false;
 static bool g_detail_seen = false;
@@ -433,14 +436,15 @@ static void *g_shared_from = nullptr;
 enum Making { kNone, kMakingMenu, kMakingList };
 static Making g_making = kNone;
 
-static inline int MenuRowCount() { return g_awaken_supported ? 4 : 3; }
+// Awaken and Raise Skills are left out while the server does not offer them.
+static inline int MenuRowCount() { return 3 + (g_awaken_supported ? 1 : 0) + (g_skill_supported ? 1 : 0); }
 static inline int MenuKindAtRow(int row) {
-    if (g_awaken_supported) {
-        static const int kOrder4[4] = { kMerge, kLevel, kAwaken, kSell };
-        return (row >= 0 && row < 4) ? kOrder4[row] : -1;
+    static const int kOrder[kKindCount] = { kMerge, kLevel, kSkill, kAwaken, kSell };
+    for (int kind : kOrder) {
+        if ((kind == kAwaken && !g_awaken_supported) || (kind == kSkill && !g_skill_supported)) continue;
+        if (row-- == 0) return kind;
     }
-    static const int kOrder3[3] = { kMerge, kLevel, kSell };
-    return (row >= 0 && row < 3) ? kOrder3[row] : -1;
+    return -1;
 }
 
 // Originals
@@ -497,6 +501,7 @@ static NSString *RouteFor(int kind, BOOL apply) {
     if (kind == kMerge)  return apply ? @"private/unit/bulk_enhance" : @"private/unit/bulk_preview";
     if (kind == kLevel)  return apply ? @"private/unit/mass_level_apply" : @"private/unit/mass_level_preview";
     if (kind == kAwaken) return apply ? @"private/unit/mass_awaken_apply" : @"private/unit/mass_awaken_preview";
+    if (kind == kSkill)  return apply ? @"private/unit/mass_skill_apply" : @"private/unit/mass_skill_preview";
     if (kind == kSell)   return apply ? @"private/unit/bulk_sell_dupes_apply" : @"private/unit/bulk_sell_dupes_preview";
     return nil;
 }
@@ -505,12 +510,14 @@ static const char *ActionVerbCStr(int kind) {
         if (kind == kMerge)  return "合成";
         if (kind == kLevel)  return "レベルアップ";
         if (kind == kAwaken) return "覚醒";
+        if (kind == kSkill)  return "ワザ強化";
         if (kind == kSell)   return "売却";
         return "";
     }
     if (kind == kMerge)  return "Merge";
     if (kind == kLevel)  return "Level Up";
     if (kind == kAwaken) return "Awaken";
+    if (kind == kSkill)  return "Raise";
     if (kind == kSell)   return "Sell";
     return "";
 }
@@ -573,6 +580,9 @@ static NSString *TranslateServerError(NSString *errMsg) {
     if ([errMsg isEqualToString:@"Insufficient Coins."]) {
         return @"コインが足りません。";
     }
+    if ([errMsg isEqualToString:@"You have no Scrolls for these units."]) {
+        return @"このキャラに使える\n巻物がありません。";
+    }
     if ([errMsg isEqualToString:@"You have no EXP Tomes for these units."]) {
         return @"このキャラに使える\n強化書がありません。";
     }
@@ -596,6 +606,9 @@ static NSString *TranslateRewardName(NSString *name) {
 static NSString *RefusalText(int kind, NSDictionary *p) {
     if (kind == kLevel && [p[@"characters"] intValue] == 0) {
         return IsJa() ? @"このキャラに使える\n強化書がありません。" : @"You have no EXP Tomes for\nthese characters.";
+    }
+    if (kind == kSkill && [p[@"characters"] intValue] == 0) {
+        return IsJa() ? @"このキャラに使える\n巻物がありません。" : @"You have no Scrolls for\nthese characters.";
     }
     if (kind == kAwaken && [p[@"count"] intValue] == 0) {
         return IsJa() ? @"素材またはコインが足りません。" : @"Not enough materials or Coins.";
@@ -640,6 +653,25 @@ static NSString *QuestionText(int kind, NSDictionary *p) {
                           FmtNum([p[@"cost"] longLongValue])];
         if (none > 0) base = [base stringByAppendingFormat:@"\n%@ more would get no Tomes", FmtNum(none)];
         return base;
+    }
+    if (kind == kSkill) {
+        int64_t none = [p[@"without_items"] longLongValue], jewels = [p[@"jewels_used"] longLongValue];
+        NSMutableString *s = IsJa()
+            ? [NSMutableString stringWithFormat:@"%@体のキャラの\nワザを強化しますか？\n\n使用する巻物：%@個",
+               FmtNum([p[@"characters"] longLongValue]), FmtNum([p[@"scrolls_used"] longLongValue])]
+            : [NSMutableString stringWithFormat:@"Raise the skills of\n%@?\n\nScrolls used: %@",
+               FmtCount([p[@"characters"] longLongValue], @"character", @"characters"), FmtNum([p[@"scrolls_used"] longLongValue])];
+        if (jewels > 0) {
+            if (IsJa()) [s appendFormat:@"\n使用する宝玉：%@個", FmtNum(jewels)];
+            else [s appendFormat:@"\nJewels used: %@", FmtNum(jewels)];
+        }
+        if (IsJa()) [s appendFormat:@"\n消費コイン：%@", FmtNum([p[@"cost"] longLongValue])];
+        else [s appendFormat:@"\nCost: %@ Coins", FmtNum([p[@"cost"] longLongValue])];
+        if (none > 0) {
+            if (IsJa()) [s appendFormat:@"\n巻物が足りないキャラ：%@体", FmtNum(none)];
+            else [s appendFormat:@"\n%@ more would get no Scrolls", FmtNum(none)];
+        }
+        return s;
     }
     if (kind == kAwaken) {
         int64_t cnt = [p[@"count"] longLongValue];
@@ -732,36 +764,42 @@ static const RowText kRowsEn[kKindCount] = {
     {"Level Up", "Level up many characters with your\nEXP Tomes", "ico_com_001"},
     {"Sell Extras", "Sell Lv. 1 copies of characters you\nown at 99 Luck", "ico_com_002"},
     {"Awaken", "Awaken max level characters\nall at once", "ico_training_001"},
+    {"Raise Skills", "Raise the skills of many characters\nwith your Scrolls and Jewels", "ico_group_005"},
 };
 static const RowText kRowsJa[kKindCount] = {
     {"重複キャラ合成", "同じキャラを合成して\n運やワザを強化します", "ico_com_006"},
     {"一括レベルアップ", "強化書を使って\nまとめてレベルアップします", "ico_com_001"},
     {"余りキャラ売却", "運99のキャラを所持している場合に\n余ったLv.1のキャラを売却します", "ico_com_002"},
     {"一括覚醒", "最大レベルのキャラを\nまとめて覚醒します", "ico_training_001"},
+    {"一括ワザ強化", "巻物と宝玉を使って\nまとめてワザを強化します", "ico_group_005"},
 };
 static const char *const kTipsEn[kKindCount] = {
     "Choose the characters to merge dupes into. Long press a character to view its details.",
     "Choose the characters to level up. Long press a character to view its details.",
     "Choose the extra copies to sell. Long press a character to view its details.",
     "Choose the characters to awaken. Long press a character to view its details.",
+    "Choose the characters whose skills to raise. Long press a character to view its details.",
 };
 static const char *const kTipsJa[kKindCount] = {
     "合成先のキャラを選んでください。キャラを長押しで詳細を確認できます。",
     "レベルアップするキャラを選んでください。キャラを長押しで詳細を確認できます。",
     "売却するキャラを選んでください。キャラを長押しで詳細を確認できます。",
     "覚醒するキャラを選んでください。キャラを長押しで詳細を確認できます。",
+    "ワザを強化するキャラを選んでください。キャラを長押しで詳細を確認できます。",
 };
 static const char *const kEmptyEn[kKindCount] = {
     "No dupes to merge right now",
     "Every character is at max level",
     "No extra copies to sell right now",
     "No characters ready to awaken",
+    "No skills to raise right now",
 };
 static const char *const kEmptyJa[kKindCount] = {
     "合成できる重複キャラがいません",
     "レベルアップできるキャラがいません",
     "売却できる余りキャラがいません",
     "覚醒できるキャラがいません",
+    "ワザを強化できるキャラがいません",
 };
 static inline const RowText &EntryRow() { return IsJa() ? kEntryJa : kEntryEn; }
 static inline const RowText &KindRow(int k) {
@@ -818,7 +856,15 @@ static void RebuildMenuRows() {
     if (void *listOwner = Field<void*>(g_menu_list, kOwner)) {
         NodeSetCameraMask(listOwner, Field<uint16_t>(listOwner, kCameraMask), true);
     }
-    MuLog(@"MU_IOS menu rows updated count=%d awaken=%d", want, g_awaken_supported ? 1 : 0);
+    MuLog(@"MU_IOS menu rows updated count=%d awaken=%d skill=%d", want, g_awaken_supported ? 1 : 0, g_skill_supported ? 1 : 0);
+}
+
+static void SetSkillSupported(bool supported) {
+    if (g_skill_supported == supported) return;
+    g_skill_supported = supported;
+    if (g_menu_view && g_menu_list && !g_list.view) {
+        RebuildMenuRows();
+    }
 }
 
 static void SetAwakenSupported(bool supported) {
@@ -894,7 +940,7 @@ static void DrawIcon(void *cell, int index) {
     bool chosen = g_list.chosen.count(g_list.units[index]) != 0;
     Field<uint8_t>(model, kThumbSelected) = chosen ? 1 : 0;
     Addr<void(*)(void*,void*,void*,bool,int,void*,void*,void*)>(kFnThumbDraw)(root, unit, model, true, 2, nullptr, nullptr, nullptr);
-    int sortKey = (g_list.kind == kLevel || g_list.kind == kAwaken) ? 0 : 8; // 0 -> default 6 (level), 8 -> table[7]=14 (luck)
+    int sortKey = (g_list.kind == kLevel || g_list.kind == kAwaken || g_list.kind == kSkill) ? 0 : 8; // 0 -> default 6 (level), 8 -> table[7]=14 (luck)
     Addr<void(*)(void*,void*,int,bool)>(kFnThumbInfo)(root, unit, sortKey, true);
 }
 
@@ -1230,11 +1276,12 @@ static void RequestMassLists(bool automatic, bool blockKeep) {
             if (IsFallbackError(errMsg)) {
                 g_lists_disabled = true;
                 SetAwakenSupported(false);
+                SetSkillSupported(false);
                 MuLog(@"MU_IOS mass_lists disabled (fallback): %@", errMsg ?: @"no_resp");
                 if (g_waiting_lists_for_open && g_list.view) {
                     g_waiting_lists_for_open = false;
-                    if (g_list.kind == kAwaken) {
-                        ApplyListRowsToView(kAwaken, {});
+                    if (g_list.kind == kAwaken || g_list.kind == kSkill) {
+                        ApplyListRowsToView(g_list.kind, {});
                         ShowNotice(TranslateServerError(errMsg));
                     } else {
                         FetchListAndShow(g_list.kind, YES);
@@ -1260,6 +1307,8 @@ static void RequestMassLists(bool automatic, bool blockKeep) {
         g_cache.lists[kLevel]  = l;
         g_cache.lists[kSell]   = s;
         g_cache.lists[kAwaken] = a;
+        bool hasSkill = [resp[@"skill"] isKindOfClass:[NSArray class]];
+        g_cache.lists[kSkill]  = hasSkill ? IntVecFromArray(resp[@"skill"]) : std::vector<int>{};
         g_cache.keep = [resp[@"keep"] respondsToSelector:@selector(intValue)] ? [resp[@"keep"] intValue] : reqKeep;
         g_cache.ts = CFAbsoluteTimeGetCurrent();
         g_cache.box_count = reqSnap.count;
@@ -1268,6 +1317,7 @@ static void RequestMassLists(bool automatic, bool blockKeep) {
         g_cache.valid = true;
         g_cache.failed = false;
         SetAwakenSupported(hasAwaken);
+        SetSkillSupported(hasSkill);
         MuLog(@"MU_IOS lists arrived merge=%d level=%d awaken=%d sell=%d has_awaken=%d",
               (int)m.size(), (int)l.size(), (int)a.size(), (int)s.size(), hasAwaken ? 1 : 0);
         if (g_waiting_lists_for_open && g_list.view) {
@@ -1303,7 +1353,7 @@ static void FetchListAndShow(int kind, BOOL refresh) {
         vals = MergeValues(@[], g_keep);
     } else if (kind == kLevel) {
         vals = @{};
-    } else if (kind == kAwaken) {
+    } else if (kind == kAwaken || kind == kSkill) {
         vals = @{@"selected_units": @[]};
     } else if (kind == kSell) {
         vals = @{@"excluded": @[]};
@@ -1378,7 +1428,7 @@ static void RequestActionConfirm() {
     NSDictionary *vals = nil;
     if (kind == kMerge) {
         vals = MergeValues(no, g_keep);
-    } else if (kind == kLevel || kind == kAwaken) {
+    } else if (kind == kLevel || kind == kAwaken || kind == kSkill) {
         vals = @{@"selected_units": yes};
     } else if (kind == kSell) {
         vals = @{@"excluded": no};
@@ -1413,7 +1463,7 @@ static void RequestActionConfirm() {
             if (kind == kMerge) {
                 return allInSet(resp[@"changes"], sentChosen);
             }
-            if (kind == kLevel) {
+            if (kind == kLevel || kind == kSkill) {
                 return allInSet(resp[@"changes"], sentChosen);
             }
             if (kind == kSell) {
@@ -1975,10 +2025,13 @@ static void ExecuteApply(NSString *route, NSDictionary *vals, NSString *opId, in
                 g_cache.lists[kLevel]  = IntVecFromArray(ld[@"level"]);
                 g_cache.lists[kSell]   = IntVecFromArray(ld[@"sell"]);
                 g_cache.lists[kAwaken] = hasAwaken ? IntVecFromArray(ld[@"awaken"]) : std::vector<int>{};
+                bool hasSkill = [ld[@"skill"] isKindOfClass:[NSArray class]];
+                g_cache.lists[kSkill]  = hasSkill ? IntVecFromArray(ld[@"skill"]) : std::vector<int>{};
                 g_cache.keep = [ld[@"keep"] intValue];
                 g_cache.valid = false;
                 g_cache.failed = false;
                 SetAwakenSupported(hasAwaken);
+                SetSkillSupported(hasSkill);
                 hasLists = true;
                 if (g_list.view && g_list.kind == kind) {
                     g_list.units = g_cache.lists[kind];
@@ -2001,6 +2054,9 @@ static void ExecuteApply(NSString *route, NSDictionary *vals, NSString *opId, in
             } else if (kind == kAwaken) {
                 done = [NSString stringWithFormat:@"%@体のキャラを覚醒しました！",
                         FmtNum([resp[@"count"] longLongValue])];
+            } else if (kind == kSkill) {
+                done = [NSString stringWithFormat:@"%@体のキャラの\nワザを強化しました！",
+                        FmtNum([resp[@"characters"] longLongValue])];
             } else if (kind == kSell) {
                 done = [NSString stringWithFormat:@"%@体のキャラを売却しました！",
                         FmtNum([resp[@"count"] longLongValue])];
@@ -2016,6 +2072,9 @@ static void ExecuteApply(NSString *route, NSDictionary *vals, NSString *opId, in
             } else if (kind == kAwaken) {
                 done = [NSString stringWithFormat:@"Awakened %@!",
                         FmtCount([resp[@"count"] longLongValue], @"character", @"characters")];
+            } else if (kind == kSkill) {
+                done = [NSString stringWithFormat:@"Raised the skills of\n%@!",
+                        FmtCount([resp[@"characters"] longLongValue], @"character", @"characters")];
             } else if (kind == kSell) {
                 done = [NSString stringWithFormat:@"Sold %@!",
                         FmtCount([resp[@"count"] longLongValue], @"extra copy", @"extra copies")];
@@ -2080,6 +2139,7 @@ static void TapUnit(int index) {
     if (!g_list.chosen.erase(seq)) {
         if (g_list.kind == kLevel && g_list.chosen.size() >= kLevelLimit) return;
         if (g_list.kind == kAwaken && g_list.chosen.size() >= kAwakenLimit) return;
+        if (g_list.kind == kSkill && g_list.chosen.size() >= kSkillLimit) return;
         g_list.chosen.insert(seq);
     }
     if (g_list.grid) {
