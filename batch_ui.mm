@@ -17,6 +17,7 @@
 #include <mach/mach.h>
 
 static BOOL ModIsJapaneseMode(void);
+static void OpenQuickTools(void);
 
 namespace mu_ios {
 
@@ -203,7 +204,9 @@ constexpr int kRow          = 5;
 constexpr int kLevelLimit   = 300;
 constexpr int kAwakenLimit  = 100;
 constexpr int kSkillLimit   = 100;
-constexpr int kKindCount    = 5;
+constexpr int kLimitLimit   = 100;
+constexpr int kLockLimit    = 300;
+constexpr int kKindCount    = 9;
 constexpr int kStatusUnits  = 3;
 constexpr int kStatusItems  = 5;
 constexpr int kOkButtonId   = 0x65;
@@ -211,12 +214,14 @@ constexpr float kCaptionW   = 196.0f;
 static float g_btn_y        = 212.0f;
 static float g_bar_top      = 262.0f;
 
-enum Kind { kMerge = 0, kLevel = 1, kSell = 2, kAwaken = 3, kSkill = 4 };
+enum Kind { kMerge = 0, kLevel = 1, kSell = 2, kAwaken = 3, kSkill = 4, kLimit = 5, kLock = 6, kUnlock = 7, kQuick = 8 };  // kQuick only opens the Quick Tools screen
 
 static inline size_t SelectionLimitFor(int kind, size_t listSize) {
     if (kind == kLevel)  return std::min<size_t>(listSize, kLevelLimit);
     if (kind == kAwaken) return std::min<size_t>(listSize, kAwakenLimit);
     if (kind == kSkill)  return std::min<size_t>(listSize, kSkillLimit);
+    if (kind == kLimit)  return std::min<size_t>(listSize, kLimitLimit);
+    if (kind == kLock || kind == kUnlock) return std::min<size_t>(listSize, kLockLimit);
     return listSize;
 }
 
@@ -369,6 +374,7 @@ static bool g_delta_busy = false;
 static bool g_items_refresh_only = false;
 static bool g_awaken_supported = true;
 static bool g_skill_supported = true;
+static bool g_extra_supported = true;  // Limit Break, Lock and Unlock
 static double g_reload_start_ts = 0.0;
 static bool g_long_pressed = false;
 static bool g_detail_seen = false;
@@ -436,15 +442,24 @@ static void *g_shared_from = nullptr;
 enum Making { kNone, kMakingMenu, kMakingList };
 static Making g_making = kNone;
 
-// Awaken and Raise Skills are left out while the server does not offer them.
-static inline int MenuRowCount() { return 3 + (g_awaken_supported ? 1 : 0) + (g_skill_supported ? 1 : 0); }
+// Actions that the server does not offer are left out.
+static inline bool KindSupported(int kind) {
+    if (kind == kAwaken) return g_awaken_supported;
+    if (kind == kSkill)  return g_skill_supported;
+    return kind < kLimit || g_extra_supported;
+}
 static inline int MenuKindAtRow(int row) {
-    static const int kOrder[kKindCount] = { kMerge, kLevel, kSkill, kAwaken, kSell };
+    if (row < 0) return -1;
+    static const int kOrder[kKindCount] = { kMerge, kLevel, kSkill, kAwaken, kLimit, kSell, kLock, kUnlock, kQuick };
     for (int kind : kOrder) {
-        if ((kind == kAwaken && !g_awaken_supported) || (kind == kSkill && !g_skill_supported)) continue;
-        if (row-- == 0) return kind;
+        if (KindSupported(kind) && row-- == 0) return kind;
     }
     return -1;
+}
+static inline int MenuRowCount() {
+    int n = 0;
+    while (MenuKindAtRow(n) >= 0) ++n;
+    return n;
 }
 
 // Originals
@@ -502,6 +517,9 @@ static NSString *RouteFor(int kind, BOOL apply) {
     if (kind == kLevel)  return apply ? @"private/unit/mass_level_apply" : @"private/unit/mass_level_preview";
     if (kind == kAwaken) return apply ? @"private/unit/mass_awaken_apply" : @"private/unit/mass_awaken_preview";
     if (kind == kSkill)  return apply ? @"private/unit/mass_skill_apply" : @"private/unit/mass_skill_preview";
+    if (kind == kLimit)  return apply ? @"private/unit/mass_limit_apply" : @"private/unit/mass_limit_preview";
+    if (kind == kLock)   return apply ? @"private/unit/mass_lock_apply" : @"private/unit/mass_lock_preview";
+    if (kind == kUnlock) return apply ? @"private/unit/mass_unlock_apply" : @"private/unit/mass_unlock_preview";
     if (kind == kSell)   return apply ? @"private/unit/bulk_sell_dupes_apply" : @"private/unit/bulk_sell_dupes_preview";
     return nil;
 }
@@ -511,6 +529,9 @@ static const char *ActionVerbCStr(int kind) {
         if (kind == kLevel)  return "レベルアップ";
         if (kind == kAwaken) return "覚醒";
         if (kind == kSkill)  return "ワザ強化";
+        if (kind == kLimit)  return "限界突破";
+        if (kind == kLock)   return "登録";
+        if (kind == kUnlock) return "解除";
         if (kind == kSell)   return "売却";
         return "";
     }
@@ -518,6 +539,9 @@ static const char *ActionVerbCStr(int kind) {
     if (kind == kLevel)  return "Level Up";
     if (kind == kAwaken) return "Awaken";
     if (kind == kSkill)  return "Raise";
+    if (kind == kLimit)  return "Limit Break";
+    if (kind == kLock)   return "Favorite";
+    if (kind == kUnlock) return "Unfavorite";
     if (kind == kSell)   return "Sell";
     return "";
 }
@@ -580,6 +604,9 @@ static NSString *TranslateServerError(NSString *errMsg) {
     if ([errMsg isEqualToString:@"Insufficient Coins."]) {
         return @"コインが足りません。";
     }
+    if ([errMsg isEqualToString:@"Not enough materials or Coins."]) {
+        return @"素材またはコインが足りません。";
+    }
     if ([errMsg isEqualToString:@"You have no Scrolls for these units."]) {
         return @"このキャラに使える\n巻物がありません。";
     }
@@ -606,6 +633,9 @@ static NSString *TranslateRewardName(NSString *name) {
 static NSString *RefusalText(int kind, NSDictionary *p) {
     if (kind == kLevel && [p[@"characters"] intValue] == 0) {
         return IsJa() ? @"このキャラに使える\n強化書がありません。" : @"You have no EXP Tomes for\nthese characters.";
+    }
+    if (kind == kLimit && [p[@"characters"] intValue] == 0) {
+        return IsJa() ? @"素材またはコインが足りません。" : @"Not enough materials or Coins.";
     }
     if (kind == kSkill && [p[@"characters"] intValue] == 0) {
         return IsJa() ? @"このキャラに使える\n巻物がありません。" : @"You have no Scrolls for\nthese characters.";
@@ -653,6 +683,25 @@ static NSString *QuestionText(int kind, NSDictionary *p) {
                           FmtNum([p[@"cost"] longLongValue])];
         if (none > 0) base = [base stringByAppendingFormat:@"\n%@ more would get no Tomes", FmtNum(none)];
         return base;
+    }
+    if (kind == kLock || kind == kUnlock) {
+        int64_t n = [p[@"characters"] longLongValue];
+        if (IsJa()) return [NSString stringWithFormat:(kind == kLock ? @"%@体のキャラを\nお気に入りに登録しますか？" : @"%@体のキャラの\nお気に入りを解除しますか？"), FmtNum(n)];
+        return [NSString stringWithFormat:(kind == kLock ? @"Add %@\nto Favorites?\n\nThey can't be sold or used\nas material." : @"Remove %@\nfrom Favorites?\n\nThey can be sold or used\nas material again."),
+                FmtCount(n, @"character", @"characters")];
+    }
+    if (kind == kLimit) {
+        int64_t none = [p[@"without_items"] longLongValue], doors = [p[@"doors_used"] longLongValue];
+        int64_t panels = [p[@"panels"] longLongValue], used = [p[@"materials_used"] longLongValue], n = [p[@"characters"] longLongValue];
+        bool ja = IsJa();
+        NSMutableString *s = ja ? [NSMutableString stringWithFormat:@"%@体のキャラを限界突破しますか？\n", FmtNum(n)]
+                                : [NSMutableString stringWithFormat:@"Limit Break %@?\n", FmtCount(n, @"character", @"characters")];
+        if (doors > 0)  [s appendFormat:(ja ? @"\n使用する扉：%@個" : @"\nDoors used: %@"), FmtNum(doors)];
+        if (panels > 0) [s appendFormat:(ja ? @"\n開放するパネル：%@枚" : @"\nPanels opened: %@"), FmtNum(panels)];
+        if (used > 0)   [s appendFormat:(ja ? @"\nパネル素材：%@個" : @"\nPanel materials used: %@"), FmtNum(used)];
+        [s appendFormat:(ja ? @"\n消費コイン：%@" : @"\nCost: %@ Coins"), FmtNum([p[@"cost"] longLongValue])];
+        if (none > 0)   [s appendFormat:(ja ? @"\n素材・コイン不足：%@体" : @"\n%@ left out: not enough\nmaterials or Coins"), FmtNum(none)];
+        return s;
     }
     if (kind == kSkill) {
         int64_t none = [p[@"without_items"] longLongValue], jewels = [p[@"jewels_used"] longLongValue];
@@ -765,6 +814,10 @@ static const RowText kRowsEn[kKindCount] = {
     {"Sell Extras", "Sell Lv. 1 copies of characters you\nown at 99 Luck", "ico_com_002"},
     {"Awaken", "Awaken max level characters\nall at once", "ico_training_001"},
     {"Raise Skills", "Raise the skills of many characters\nwith your Scrolls and Jewels", "ico_group_005"},
+    {"Limit Break", "Limit Break many characters and open\ntheir panels with your materials", "ico_release_000"},
+    {"Favorite", "Protect many characters from being\nsold or used as material", "ico_team_005"},
+    {"Unfavorite", "Remove many characters from\nyour Favorites", "ico_team_009"},
+    {"Quick Tools", "Use all tickets, max exchange, copy\nteams and find characters", "ico_menu_002"},
 };
 static const RowText kRowsJa[kKindCount] = {
     {"重複キャラ合成", "同じキャラを合成して\n運やワザを強化します", "ico_com_006"},
@@ -772,6 +825,10 @@ static const RowText kRowsJa[kKindCount] = {
     {"余りキャラ売却", "運99のキャラを所持している場合に\n余ったLv.1のキャラを売却します", "ico_com_002"},
     {"一括覚醒", "最大レベルのキャラを\nまとめて覚醒します", "ico_training_001"},
     {"一括ワザ強化", "巻物と宝玉を使って\nまとめてワザを強化します", "ico_group_005"},
+    {"一括限界突破", "素材を使ってまとめて限界突破し\nパネルも開放します", "ico_release_000"},
+    {"一括お気に入り登録", "売却や合成に使われないように\nまとめて登録します", "ico_team_005"},
+    {"一括お気に入り解除", "キャラのお気に入りを\nまとめて解除します", "ico_team_009"},
+    {"クイックツール", "チケット、交換、チームコピー、\n入手先の検索ができます", "ico_menu_002"},
 };
 static const char *const kTipsEn[kKindCount] = {
     "Choose the characters to merge dupes into. Long press a character to view its details.",
@@ -779,6 +836,10 @@ static const char *const kTipsEn[kKindCount] = {
     "Choose the extra copies to sell. Long press a character to view its details.",
     "Choose the characters to awaken. Long press a character to view its details.",
     "Choose the characters whose skills to raise. Long press a character to view its details.",
+    "Choose the characters to Limit Break. Long press a character to view its details.",
+    "Choose the characters to add to Favorites. Long press a character to view its details.",
+    "Choose the characters to remove from Favorites. Long press a character to view its details.",
+    "",
 };
 static const char *const kTipsJa[kKindCount] = {
     "合成先のキャラを選んでください。キャラを長押しで詳細を確認できます。",
@@ -786,6 +847,10 @@ static const char *const kTipsJa[kKindCount] = {
     "売却するキャラを選んでください。キャラを長押しで詳細を確認できます。",
     "覚醒するキャラを選んでください。キャラを長押しで詳細を確認できます。",
     "ワザを強化するキャラを選んでください。キャラを長押しで詳細を確認できます。",
+    "限界突破するキャラを選んでください。キャラを長押しで詳細を確認できます。",
+    "お気に入りに登録するキャラを選んでください。キャラを長押しで詳細を確認できます。",
+    "お気に入りを解除するキャラを選んでください。キャラを長押しで詳細を確認できます。",
+    "",
 };
 static const char *const kEmptyEn[kKindCount] = {
     "No dupes to merge right now",
@@ -793,6 +858,10 @@ static const char *const kEmptyEn[kKindCount] = {
     "No extra copies to sell right now",
     "No characters ready to awaken",
     "No skills to raise right now",
+    "No characters to Limit Break right now",
+    "Every character is a Favorite",
+    "No Favorites",
+    "",
 };
 static const char *const kEmptyJa[kKindCount] = {
     "合成できる重複キャラがいません",
@@ -800,6 +869,10 @@ static const char *const kEmptyJa[kKindCount] = {
     "売却できる余りキャラがいません",
     "覚醒できるキャラがいません",
     "ワザを強化できるキャラがいません",
+    "限界突破できるキャラがいません",
+    "登録できるキャラがいません",
+    "お気に入りのキャラがいません",
+    "",
 };
 static inline const RowText &EntryRow() { return IsJa() ? kEntryJa : kEntryEn; }
 static inline const RowText &KindRow(int k) {
@@ -857,6 +930,14 @@ static void RebuildMenuRows() {
         NodeSetCameraMask(listOwner, Field<uint16_t>(listOwner, kCameraMask), true);
     }
     MuLog(@"MU_IOS menu rows updated count=%d awaken=%d skill=%d", want, g_awaken_supported ? 1 : 0, g_skill_supported ? 1 : 0);
+}
+
+static void SetExtraSupported(bool supported) {
+    if (g_extra_supported == supported) return;
+    g_extra_supported = supported;
+    if (g_menu_view && g_menu_list && !g_list.view) {
+        RebuildMenuRows();
+    }
 }
 
 static void SetSkillSupported(bool supported) {
@@ -940,7 +1021,7 @@ static void DrawIcon(void *cell, int index) {
     bool chosen = g_list.chosen.count(g_list.units[index]) != 0;
     Field<uint8_t>(model, kThumbSelected) = chosen ? 1 : 0;
     Addr<void(*)(void*,void*,void*,bool,int,void*,void*,void*)>(kFnThumbDraw)(root, unit, model, true, 2, nullptr, nullptr, nullptr);
-    int sortKey = (g_list.kind == kLevel || g_list.kind == kAwaken || g_list.kind == kSkill) ? 0 : 8; // 0 -> default 6 (level), 8 -> table[7]=14 (luck)
+    int sortKey = (g_list.kind == kLevel || g_list.kind >= kAwaken) ? 0 : 8; // 0 -> default 6 (level), 8 -> table[7]=14 (luck)
     Addr<void(*)(void*,void*,int,bool)>(kFnThumbInfo)(root, unit, sortKey, true);
 }
 
@@ -1277,10 +1358,11 @@ static void RequestMassLists(bool automatic, bool blockKeep) {
                 g_lists_disabled = true;
                 SetAwakenSupported(false);
                 SetSkillSupported(false);
+                SetExtraSupported(false);
                 MuLog(@"MU_IOS mass_lists disabled (fallback): %@", errMsg ?: @"no_resp");
                 if (g_waiting_lists_for_open && g_list.view) {
                     g_waiting_lists_for_open = false;
-                    if (g_list.kind == kAwaken || g_list.kind == kSkill) {
+                    if (g_list.kind >= kAwaken) {
                         ApplyListRowsToView(g_list.kind, {});
                         ShowNotice(TranslateServerError(errMsg));
                     } else {
@@ -1309,6 +1391,10 @@ static void RequestMassLists(bool automatic, bool blockKeep) {
         g_cache.lists[kAwaken] = a;
         bool hasSkill = [resp[@"skill"] isKindOfClass:[NSArray class]];
         g_cache.lists[kSkill]  = hasSkill ? IntVecFromArray(resp[@"skill"]) : std::vector<int>{};
+        bool hasExtra = [resp[@"limit"] isKindOfClass:[NSArray class]] && [resp[@"lock"] isKindOfClass:[NSArray class]] && [resp[@"unlock"] isKindOfClass:[NSArray class]];
+        g_cache.lists[kLimit]  = hasExtra ? IntVecFromArray(resp[@"limit"]) : std::vector<int>{};
+        g_cache.lists[kLock]   = hasExtra ? IntVecFromArray(resp[@"lock"]) : std::vector<int>{};
+        g_cache.lists[kUnlock] = hasExtra ? IntVecFromArray(resp[@"unlock"]) : std::vector<int>{};
         g_cache.keep = [resp[@"keep"] respondsToSelector:@selector(intValue)] ? [resp[@"keep"] intValue] : reqKeep;
         g_cache.ts = CFAbsoluteTimeGetCurrent();
         g_cache.box_count = reqSnap.count;
@@ -1318,6 +1404,7 @@ static void RequestMassLists(bool automatic, bool blockKeep) {
         g_cache.failed = false;
         SetAwakenSupported(hasAwaken);
         SetSkillSupported(hasSkill);
+        SetExtraSupported(hasExtra);
         MuLog(@"MU_IOS lists arrived merge=%d level=%d awaken=%d sell=%d has_awaken=%d",
               (int)m.size(), (int)l.size(), (int)a.size(), (int)s.size(), hasAwaken ? 1 : 0);
         if (g_waiting_lists_for_open && g_list.view) {
@@ -1353,7 +1440,7 @@ static void FetchListAndShow(int kind, BOOL refresh) {
         vals = MergeValues(@[], g_keep);
     } else if (kind == kLevel) {
         vals = @{};
-    } else if (kind == kAwaken || kind == kSkill) {
+    } else if (kind >= kAwaken) {
         vals = @{@"selected_units": @[]};
     } else if (kind == kSell) {
         vals = @{@"excluded": @[]};
@@ -1428,7 +1515,7 @@ static void RequestActionConfirm() {
     NSDictionary *vals = nil;
     if (kind == kMerge) {
         vals = MergeValues(no, g_keep);
-    } else if (kind == kLevel || kind == kAwaken || kind == kSkill) {
+    } else if (kind == kLevel || kind >= kAwaken) {
         vals = @{@"selected_units": yes};
     } else if (kind == kSell) {
         vals = @{@"excluded": no};
@@ -1463,8 +1550,11 @@ static void RequestActionConfirm() {
             if (kind == kMerge) {
                 return allInSet(resp[@"changes"], sentChosen);
             }
-            if (kind == kLevel || kind == kSkill) {
+            if (kind == kLevel || kind == kSkill || kind == kLimit) {
                 return allInSet(resp[@"changes"], sentChosen);
+            }
+            if (kind == kLock || kind == kUnlock) {
+                return allInSet(resp[@"changes"], sentChosen) && [resp[@"characters"] longLongValue] == (long long)sentChosen.size();
             }
             if (kind == kSell) {
                 return allInSet(resp[@"units"], sentShown) &&
@@ -1587,6 +1677,17 @@ static void StartFullReloadFallback(int kind, const char *reason, bool hasLists)
         if (g_reload_stage != 0 && g_reload_token == tok) OnReloadFinished(false);
     });
     if (!RequestStatusReload(kStatusUnits, true)) OnReloadFinished(false);
+}
+
+// Quick Tools closed after changes. The Mass Upgrade menu is still below it, where a reload is safe.
+static void QuickToolsChanged(int coins, int ghosts) {
+    if (coins >= 0) {
+        Addr<void(*)(int)>(kFnSetBit)(coins);
+        if (void *h = *Addr<void**>(kHeaderGlobal)) Addr<void(*)(void*)>(kFnHeaderUpdateBit)(h);
+    }
+    if (ghosts >= 0) *Addr<int32_t*>(kPuchiMedalsGlobal) = ghosts;
+    g_lists_gen++;
+    StartFullReloadFallback(kQuick, "quick tools", false);
 }
 
 static void OnReloadFinished(bool ok) {
@@ -2027,11 +2128,16 @@ static void ExecuteApply(NSString *route, NSDictionary *vals, NSString *opId, in
                 g_cache.lists[kAwaken] = hasAwaken ? IntVecFromArray(ld[@"awaken"]) : std::vector<int>{};
                 bool hasSkill = [ld[@"skill"] isKindOfClass:[NSArray class]];
                 g_cache.lists[kSkill]  = hasSkill ? IntVecFromArray(ld[@"skill"]) : std::vector<int>{};
+                bool hasExtra = [ld[@"limit"] isKindOfClass:[NSArray class]] && [ld[@"lock"] isKindOfClass:[NSArray class]] && [ld[@"unlock"] isKindOfClass:[NSArray class]];
+                g_cache.lists[kLimit]  = hasExtra ? IntVecFromArray(ld[@"limit"]) : std::vector<int>{};
+                g_cache.lists[kLock]   = hasExtra ? IntVecFromArray(ld[@"lock"]) : std::vector<int>{};
+                g_cache.lists[kUnlock] = hasExtra ? IntVecFromArray(ld[@"unlock"]) : std::vector<int>{};
                 g_cache.keep = [ld[@"keep"] intValue];
                 g_cache.valid = false;
                 g_cache.failed = false;
                 SetAwakenSupported(hasAwaken);
                 SetSkillSupported(hasSkill);
+                SetExtraSupported(hasExtra);
                 hasLists = true;
                 if (g_list.view && g_list.kind == kind) {
                     g_list.units = g_cache.lists[kind];
@@ -2057,6 +2163,13 @@ static void ExecuteApply(NSString *route, NSDictionary *vals, NSString *opId, in
             } else if (kind == kSkill) {
                 done = [NSString stringWithFormat:@"%@体のキャラの\nワザを強化しました！",
                         FmtNum([resp[@"characters"] longLongValue])];
+            } else if (kind == kLimit) {
+                done = [NSString stringWithFormat:@"%@体のキャラを限界突破しました！",
+                        FmtNum([resp[@"characters"] longLongValue])];
+                if ([resp[@"panels"] longLongValue] > 0) done = [done stringByAppendingFormat:@"\n開放したパネル：%@枚", FmtNum([resp[@"panels"] longLongValue])];
+            } else if (kind == kLock || kind == kUnlock) {
+                done = [NSString stringWithFormat:(kind == kLock ? @"%@体のキャラを\nお気に入りに登録しました！" : @"%@体のキャラの\nお気に入りを解除しました！"),
+                        FmtNum([resp[@"characters"] longLongValue])];
             } else if (kind == kSell) {
                 done = [NSString stringWithFormat:@"%@体のキャラを売却しました！",
                         FmtNum([resp[@"count"] longLongValue])];
@@ -2074,6 +2187,13 @@ static void ExecuteApply(NSString *route, NSDictionary *vals, NSString *opId, in
                         FmtCount([resp[@"count"] longLongValue], @"character", @"characters")];
             } else if (kind == kSkill) {
                 done = [NSString stringWithFormat:@"Raised the skills of\n%@!",
+                        FmtCount([resp[@"characters"] longLongValue], @"character", @"characters")];
+            } else if (kind == kLimit) {
+                done = [NSString stringWithFormat:@"Upgraded %@!",
+                        FmtCount([resp[@"characters"] longLongValue], @"character", @"characters")];
+                if ([resp[@"panels"] longLongValue] > 0) done = [done stringByAppendingFormat:@"\nPanels opened: %@", FmtNum([resp[@"panels"] longLongValue])];
+            } else if (kind == kLock || kind == kUnlock) {
+                done = [NSString stringWithFormat:(kind == kLock ? @"Added %@\nto Favorites!" : @"Removed %@\nfrom Favorites!"),
                         FmtCount([resp[@"characters"] longLongValue], @"character", @"characters")];
             } else if (kind == kSell) {
                 done = [NSString stringWithFormat:@"Sold %@!",
@@ -2140,6 +2260,7 @@ static void TapUnit(int index) {
         if (g_list.kind == kLevel && g_list.chosen.size() >= kLevelLimit) return;
         if (g_list.kind == kAwaken && g_list.chosen.size() >= kAwakenLimit) return;
         if (g_list.kind == kSkill && g_list.chosen.size() >= kSkillLimit) return;
+        if (g_list.kind >= kLimit && g_list.chosen.size() >= SelectionLimitFor(g_list.kind, g_list.units.size())) return;
         g_list.chosen.insert(seq);
     }
     if (g_list.grid) {
@@ -2196,6 +2317,10 @@ static void hook_ugmv_touch_ended(void *listener, void *touch, void *node) {
         int idx = ButtonIndex(node);
         if (view == g_menu_view) {
             int kind = MenuKindAtRow(idx);
+            if (kind == kQuick) {
+                if (!IsTransitioning() && !g_reloading && !g_busy && !g_delta_busy) OpenQuickTools();
+                return;
+            }
             if (kind >= 0 && !IsTransitioning() && !g_reloading && !g_busy) {
                 double now = CFAbsoluteTimeGetCurrent();
                 if (!g_lists_disabled && CacheFreshForKeep(now)) {
@@ -2387,3 +2512,307 @@ static void InstallMassUpgradeHooks() {
 }
 
 } // namespace mu_ios
+
+// ---- Quick Tools -------------------------------------------------------------------------------------------------
+// The server sends every page (private_quick_tools.py); this screen only draws it, like QuickToolsDialog.java.
+
+static UIColor *QtColor(uint32_t rgb) {
+    return [UIColor colorWithRed:((rgb >> 16) & 255) / 255.0 green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1.0];
+}
+static NSString *QtText(NSDictionary *d, NSString *key) {
+    return [d[key] isKindOfClass:[NSString class]] ? d[key] : @"";
+}
+static NSArray *QtList(NSDictionary *d, NSString *key) {
+    return [d[key] isKindOfClass:[NSArray class]] ? d[key] : @[];
+}
+
+@interface ModQuickToolsVC : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *pages;
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UITextField *field;
+@property (nonatomic, assign) BOOL busy;
+@property (nonatomic, assign) BOOL dirty;
+@property (nonatomic, assign) int coins;
+@property (nonatomic, assign) int ghosts;
+@end
+
+@implementation ModQuickToolsVC
+- (NSString *)t:(NSString *)en ja:(NSString *)ja { return ModIsJapaneseMode() ? ja : en; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.pages = [NSMutableArray new];
+    self.coins = self.ghosts = -1;
+    self.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.68];
+    [self load:@"home" args:@{} replace:NO];
+}
+
+- (void)onClose {
+    if (self.busy) return;
+    BOOL changed = self.dirty;
+    int coins = self.coins, ghosts = self.ghosts;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (changed) mu_ios::QuickToolsChanged(coins, ghosts);
+    }];
+}
+- (void)onBack {
+    if (self.busy || self.pages.count < 2) return;
+    [self.pages removeLastObject];
+    [self draw:nil];
+}
+
+- (void)send:(NSString *)action values:(NSDictionary *)values opId:(NSString *)opId retry:(BOOL)retry done:(void (^)(NSDictionary *, NSString *))done {
+    double wait = mu_ios::WaitSecondsForPlayerRequest(CFAbsoluteTimeGetCurrent());
+    if (wait > 0.0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self send:action values:values opId:opId retry:retry done:done];
+        });
+        return;
+    }
+    mu_ios::RecordRequestTime();
+    [ModInventoryHud postFullToolAction:action values:values opId:opId timeout:90.0 completion:^(NSDictionary *resp, NSString *errMsg, BOOL isNet) {
+        if (isNet && retry && opId) {  // same operation ID: the server never applies it twice
+            [self send:action values:values opId:opId retry:NO done:done];
+            return;
+        }
+        NSString *error = errMsg ?: (resp ? nil : @"");
+        if (error && (isNet || error.length == 0)) error = [self t:@"Could not reach the server.\nPlease try again." ja:@"サーバーとの通信に失敗しました。\nもう一度お試しください。"];
+        done(error ? nil : resp, error);
+    }];
+}
+
+- (void)load:(NSString *)page args:(NSDictionary *)args replace:(BOOL)replace {
+    if (self.busy) return;
+    self.busy = YES;
+    [self draw:[self t:@"Loading..." ja:@"読み込み中..."]];
+    NSDictionary *values = @{@"page": page, @"args": args, @"lang": ModIsJapaneseMode() ? @"ja" : @"en"};
+    [self send:@"private/collection/quick_view" values:values opId:nil retry:NO done:^(NSDictionary *r, NSString *error) {
+        self.busy = NO;
+        if (!r) {
+            [self draw:nil];
+            [self message:error];
+            return;
+        }
+        NSMutableDictionary *p = [r mutableCopy];
+        p[@"at"] = @{@"page": page, @"args": args};
+        if (replace && self.pages.count > 0) [self.pages removeLastObject];
+        [self.pages addObject:p];
+        [self draw:nil];
+    }];
+}
+
+- (void)apply:(NSDictionary *)action {
+    if (self.busy) return;
+    self.busy = YES;
+    [self draw:[self t:@"Please wait..." ja:@"お待ちください..."]];
+    NSMutableDictionary *values = [action mutableCopy];
+    values[@"lang"] = ModIsJapaneseMode() ? @"ja" : @"en";
+    [self send:@"private/collection/quick_apply" values:values opId:mu_ios::NewOpId32() retry:YES done:^(NSDictionary *r, NSString *error) {
+        self.busy = NO;
+        if ([r[@"refresh"] boolValue]) self.dirty = YES;
+        if ([r[@"coins_after"] isKindOfClass:[NSNumber class]]) self.coins = [r[@"coins_after"] intValue];
+        if ([r[@"ghosts_after"] isKindOfClass:[NSNumber class]]) self.ghosts = [r[@"ghosts_after"] intValue];
+        if ([r[@"view"] isKindOfClass:[NSDictionary class]]) {  // older pages show old amounts now: keep only the first one
+            while (self.pages.count > 1) [self.pages removeLastObject];
+            [self.pages addObject:r[@"view"]];
+        }
+        [self draw:nil];
+        [self message:r ? QtText(r, @"message") : error];
+    }];
+}
+
+- (void)message:(NSString *)text {
+    if (text.length == 0) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:nil message:text preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (UILabel *)label:(NSString *)text size:(CGFloat)size color:(UIColor *)color bold:(BOOL)bold width:(CGFloat)width {
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, width, 10)];
+    l.numberOfLines = 0;
+    l.text = text;
+    l.textColor = color;
+    l.font = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
+    CGSize fit = [l sizeThatFits:CGSizeMake(width, 4000)];
+    l.frame = CGRectMake(0, 0, width, ceil(fit.height));
+    return l;
+}
+- (UIButton *)button:(NSString *)title frame:(CGRect)frame color:(UIColor *)color action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = frame;
+    b.backgroundColor = QtColor(0x1E293B);
+    b.layer.cornerRadius = 8;
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:color forState:UIControlStateNormal];
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)draw:(NSString *)wait {
+    [self.card removeFromSuperview];
+    self.field = nil;
+    NSDictionary *p = self.pages.lastObject ?: @{};
+    CGSize screen = self.view.bounds.size;
+    CGFloat W = MIN(screen.width - 24.0, 440.0), H = MIN(screen.height - 120.0, 640.0), inner = W - 28.0;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake((screen.width - W) * 0.5, (screen.height - H) * 0.5, W, H)];
+    card.backgroundColor = QtColor(0x0F172A);
+    card.layer.cornerRadius = 16;
+    card.layer.borderWidth = 1.5;
+    card.layer.borderColor = QtColor(0x334155).CGColor;
+    [self.view addSubview:card];
+    self.card = card;
+
+    BOOL canBack = self.pages.count > 1;
+    if (canBack) [card addSubview:[self button:[self t:@"Back" ja:@"戻る"] frame:CGRectMake(14, 12, 60, 30) color:UIColor.whiteColor action:@selector(onBack)]];
+    NSString *title = QtText(p, @"title");
+    UILabel *head = [[UILabel alloc] initWithFrame:CGRectMake(canBack ? 84 : 14, 12, W - (canBack ? 172 : 102), 30)];
+    head.text = title.length > 0 ? title : [self t:@"Quick Tools" ja:@"クイックツール"];
+    head.textColor = UIColor.whiteColor;
+    head.font = [UIFont boldSystemFontOfSize:16];
+    head.adjustsFontSizeToFitWidth = YES;
+    head.minimumScaleFactor = 0.6;
+    [card addSubview:head];
+    [card addSubview:[self button:[self t:@"Close" ja:@"閉じる"] frame:CGRectMake(W - 80, 12, 66, 30) color:UIColor.whiteColor action:@selector(onClose)]];
+
+    CGFloat top = 52.0;
+    if (wait) {
+        UILabel *w = [[UILabel alloc] initWithFrame:CGRectMake(14, top, inner, H - top - 14)];
+        w.text = wait;
+        w.textAlignment = NSTextAlignmentCenter;
+        w.textColor = QtColor(0x94A3B8);
+        w.font = [UIFont systemFontOfSize:14];
+        [card addSubview:w];
+        return;
+    }
+    if ([p[@"search"] boolValue] && p[@"at"]) {  // not on a page that came back after a change
+        UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(14, top, inner - 84, 34)];
+        f.text = QtText(p, @"query");
+        f.placeholder = [self t:@"Search by name" ja:@"名前で検索"];
+        f.textColor = UIColor.blackColor;
+        f.font = [UIFont systemFontOfSize:14];
+        f.borderStyle = UITextBorderStyleRoundedRect;
+        f.backgroundColor = UIColor.whiteColor;
+        f.autocorrectionType = UITextAutocorrectionTypeNo;
+        f.returnKeyType = UIReturnKeySearch;
+        f.delegate = self;
+        [card addSubview:f];
+        self.field = f;
+        [card addSubview:[self button:[self t:@"Search" ja:@"検索"] frame:CGRectMake(W - 14 - 76, top, 76, 34) color:UIColor.whiteColor action:@selector(onSearch)]];
+        top += 42.0;
+    }
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(14, top, inner, H - top - 12)];
+    [card addSubview:scroll];
+    CGFloat y = 4.0;
+    NSString *note = QtText(p, @"note");
+    if (note.length > 0) {
+        UILabel *l = [self label:note size:13 color:QtColor(0x94A3B8) bold:NO width:inner];
+        l.frame = CGRectMake(0, y, inner, l.frame.size.height);
+        [scroll addSubview:l];
+        y += l.frame.size.height + 8;
+    }
+    NSArray *rows = QtList(p, @"rows"), *buttons = QtList(p, @"buttons");
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        NSDictionary *r = rows[i];
+        if (![r isKindOfClass:[NSDictionary class]]) continue;
+        BOOL opens = [r[@"go"] isKindOfClass:[NSDictionary class]];
+        NSString *tagText = QtText(r, @"tag"), *sub = QtText(r, @"text");
+        CGFloat tagW = tagText.length > 0 ? 82.0 : 0.0, words = inner - 24 - tagW;
+        UILabel *a = [self label:QtText(r, @"title") size:14 color:(opens ? QtColor(0xF5C542) : UIColor.whiteColor) bold:YES width:words];
+        UILabel *b = sub.length > 0 ? [self label:sub size:12 color:QtColor(0x94A3B8) bold:NO width:words] : nil;
+        CGFloat h = 18 + a.frame.size.height + (b ? b.frame.size.height + 2 : 0);
+        UIButton *line = [self button:@"" frame:CGRectMake(0, y, inner, h) color:UIColor.whiteColor action:@selector(onRow:)];
+        line.tag = (NSInteger)i;
+        line.userInteractionEnabled = opens;
+        a.frame = CGRectMake(12, 9, words, a.frame.size.height);
+        [line addSubview:a];
+        if (b) {
+            b.frame = CGRectMake(12, 11 + a.frame.size.height, words, b.frame.size.height);
+            [line addSubview:b];
+        }
+        if (tagW > 0) {
+            UILabel *tag = [[UILabel alloc] initWithFrame:CGRectMake(inner - 12 - tagW, 0, tagW, h)];
+            tag.text = tagText;
+            tag.textAlignment = NSTextAlignmentRight;
+            tag.textColor = QtColor(0x4ADE80);
+            tag.font = [UIFont boldSystemFontOfSize:11];
+            tag.adjustsFontSizeToFitWidth = YES;
+            tag.minimumScaleFactor = 0.6;
+            [line addSubview:tag];
+        }
+        [scroll addSubview:line];
+        y += h + 6;
+    }
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        if (![buttons[i] isKindOfClass:[NSDictionary class]]) continue;
+        UIButton *b = [self button:QtText(buttons[i], @"label") frame:CGRectMake(0, y, inner, 44) color:QtColor(0x38BDF8) action:@selector(onButton:)];
+        b.tag = (NSInteger)i;
+        b.layer.borderWidth = 1.0;
+        b.layer.borderColor = QtColor(0x38BDF8).CGColor;
+        [scroll addSubview:b];
+        y += 52;
+    }
+    NSString *empty = QtText(p, @"empty");
+    if (rows.count == 0 && buttons.count == 0 && empty.length > 0) {
+        UILabel *l = [self label:empty size:14 color:UIColor.whiteColor bold:NO width:inner];
+        l.frame = CGRectMake(0, y + 12, inner, l.frame.size.height);
+        [scroll addSubview:l];
+        y += l.frame.size.height + 24;
+    }
+    scroll.contentSize = CGSizeMake(inner, y);
+}
+
+- (void)onRow:(UIButton *)b {
+    NSArray *rows = QtList(self.pages.lastObject, @"rows");
+    if (self.busy || b.tag < 0 || b.tag >= (NSInteger)rows.count) return;
+    NSDictionary *go = rows[(NSUInteger)b.tag][@"go"];
+    if (![go isKindOfClass:[NSDictionary class]]) return;
+    [self load:QtText(go, @"page") args:([go[@"args"] isKindOfClass:[NSDictionary class]] ? go[@"args"] : @{}) replace:NO];
+}
+
+- (void)onButton:(UIButton *)b {
+    NSArray *buttons = QtList(self.pages.lastObject, @"buttons");
+    if (self.busy || b.tag < 0 || b.tag >= (NSInteger)buttons.count) return;
+    NSDictionary *it = buttons[(NSUInteger)b.tag], *action = it[@"do"];
+    if (![action isKindOfClass:[NSDictionary class]]) return;
+    NSString *yes = QtText(it, @"yes");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:nil message:QtText(it, @"ask") preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:[self t:@"Cancel" ja:@"キャンセル"] style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:(yes.length > 0 ? yes : @"OK") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        (void)x;
+        [self apply:action];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onSearch {
+    NSDictionary *at = self.pages.lastObject[@"at"];
+    if (self.busy || ![at isKindOfClass:[NSDictionary class]]) return;
+    NSString *q = self.field.text ?: @"";
+    if (q.length > 40) q = [q substringToIndex:40];
+    NSMutableDictionary *args = [at[@"args"] mutableCopy];
+    args[@"q"] = q;
+    [self.field resignFirstResponder];
+    [self load:at[@"page"] args:args replace:YES];
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)f {
+    (void)f;
+    [self onSearch];
+    return YES;
+}
+@end
+
+static void OpenQuickTools(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *top = gLogWindow.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        if (!top || [top isKindOfClass:[ModQuickToolsVC class]]) return;
+        ModQuickToolsVC *vc = [ModQuickToolsVC new];
+        vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+        [top presentViewController:vc animated:YES completion:nil];
+    });
+}
