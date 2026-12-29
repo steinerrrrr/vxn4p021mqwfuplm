@@ -403,6 +403,8 @@ struct DeltaUpdateItem {
     std::vector<int> removed;
     std::string reply_json;
     std::string enhanced_json;
+    std::vector<int64_t> bt;  // Limit Break bonuses: HP, attack, heal before, then after
+    int favorite = -1;        // 0 or 1: only this mark changes
 };
 struct DeltaState {
     int kind = 0;
@@ -1679,14 +1681,22 @@ static void StartFullReloadFallback(int kind, const char *reason, bool hasLists)
     if (!RequestStatusReload(kStatusUnits, true)) OnReloadFinished(false);
 }
 
-// Quick Tools closed after changes. The Mass Upgrade menu is still below it, where a reload is safe.
-static void QuickToolsChanged(int coins, int ghosts) {
+static bool g_quick_again = false;
+// After a change in Quick Tools, while its screen is still open: refresh behind it. The Mass Upgrade menu is below, where this is safe.
+static void QuickToolsChanged(bool units, int coins, int ghosts) {
     if (coins >= 0) {
         Addr<void(*)(int)>(kFnSetBit)(coins);
         if (void *h = *Addr<void**>(kHeaderGlobal)) Addr<void(*)(void*)>(kFnHeaderUpdateBit)(h);
     }
     if (ghosts >= 0) *Addr<int32_t*>(kPuchiMedalsGlobal) = ghosts;
+    if (g_reload_stage != 0) { g_quick_again = true; return; }  // changed again during a reload: once more when it is done
     g_lists_gen++;
+    g_cache.valid = false;
+    if (!units) {
+        g_items_refresh_only = true;
+        if (!RequestStatusReload(kStatusItems, false)) g_items_refresh_only = false;
+        return;
+    }
     StartFullReloadFallback(kQuick, "quick tools", false);
 }
 
@@ -1708,6 +1718,11 @@ static void OnReloadFinished(bool ok) {
     double took = (g_reload_start_ts > 0.0) ? (CFAbsoluteTimeGetCurrent() - g_reload_start_ts) : 0.0;
     g_reload_start_ts = 0.0;
     MuLog(@"MU_IOS box reload took %.1fs", took);
+    if (g_quick_again && g_confirm_kind == kQuick) {
+        g_quick_again = false;
+        QuickToolsChanged(true, -1, -1);
+        return;
+    }
     bool hadApplyLists = g_apply_lists_pending;
     g_apply_lists_pending = false;
     if (!ok) {
@@ -1760,6 +1775,14 @@ static bool ParseBoxDelta(NSDictionary *deltaDict, int kind, DeltaState &out, co
     for (id entryObj in (NSArray *)updObj) {
         if (![entryObj isKindOfClass:[NSDictionary class]]) { errReason = "bad updated entry"; return false; }
         NSDictionary *entry = (NSDictionary *)entryObj;
+        if (entry[@"favorite"]) {
+            DeltaUpdateItem one;
+            one.seq = SeqFromObj(entry[@"seq"]);
+            one.favorite = [entry[@"favorite"] boolValue] ? 1 : 0;
+            if (one.seq <= 0) { errReason = "bad favorite seq"; return false; }
+            out.updated.push_back(std::move(one));
+            continue;
+        }
         id repObj = entry[@"reply"];
         if (![repObj isKindOfClass:[NSDictionary class]]) { errReason = "missing entry reply"; return false; }
         NSDictionary *rep = (NSDictionary *)repObj;
@@ -1791,6 +1814,9 @@ static bool ParseBoxDelta(NSDictionary *deltaDict, int kind, DeltaState &out, co
         if ([lvObj respondsToSelector:@selector(intValue)]) it.exp_level = [lvObj intValue];
         if ([bugObj respondsToSelector:@selector(intValue)]) it.exp_bug = [bugObj intValue];
         it.enhanced_json.assign((const char *)enhData.bytes, enhData.length);
+        if ([entry[@"bt"] isKindOfClass:[NSArray class]] && [(NSArray *)entry[@"bt"] count] == 6) {
+            for (id v in (NSArray *)entry[@"bt"]) it.bt.push_back([v longLongValue]);
+        }
         if (expBt > 0) {
             NSError *repErr = nil;
             NSData *repData = [NSJSONSerialization dataWithJSONObject:rep options:0 error:&repErr];
@@ -1889,8 +1915,20 @@ static bool ApplyOneUpdatedUnit(const DeltaUpdateItem &it, const char *&errReaso
     int64_t oldBtHp = Addr<int64_t(*)(void*)>(kFnUnitGetBtHp)(oldUnit);
     int64_t oldBtAtk = Addr<int64_t(*)(void*)>(kFnUnitGetBtAtk)(oldUnit);
     int64_t oldBtHeal = Addr<int64_t(*)(void*)>(kFnUnitGetBtHeal)(oldUnit);
+    if (it.favorite >= 0) {
+        Addr<void(*)(void*,bool)>(kFnUnitSetFavorite)(oldUnit, it.favorite == 1);
+        if (void *db = Addr<void*(*)()>(kFnGetUserDb)()) Addr<void(*)(void*,void*)>(kFnUnitSave)(oldUnit, db);
+        return true;
+    }
+    int64_t newBtHp = oldBtHp, newBtAtk = oldBtAtk, newBtHeal = oldBtHeal;
+    // Limit Break: bonuses before and after, from the same table the game uses.
+    bool btKnown = it.bt.size() == 6 && it.bt[0] == oldBtHp && it.bt[1] == oldBtAtk && it.bt[2] == oldBtHeal;
+    if (btKnown) { newBtHp = it.bt[3]; newBtAtk = it.bt[4]; newBtHeal = it.bt[5]; }
+    if (it.bt.size() == 6 && !btKnown) { errReason = "bt bonus before differs"; return false; }
     const char *slowReason = nullptr;
-    if (oldBt != it.exp_bt) {
+    if (btKnown) {
+        // nothing to look up
+    } else if (oldBt != it.exp_bt) {
         slowReason = "bt level changed";
     } else if (it.exp_bt > 0 && oldBtHp == 0 && oldBtAtk == 0 && oldBtHeal == 0) {
         slowReason = "bt bonuses all zero on old unit";
@@ -1935,9 +1973,9 @@ static bool ApplyOneUpdatedUnit(const DeltaUpdateItem &it, const char *&errReaso
     int64_t costume = Addr<int64_t(*)(void*)>(kFnUnitGetCostumeId)(oldUnit);
     Addr<void(*)(void*,int64_t)>(kFnUnitSetCostumeId)(fresh, costume);
     if (it.exp_bt > 0) {
-        Addr<void(*)(void*,int64_t)>(kFnUnitSetBtHp)(fresh, oldBtHp);
-        Addr<void(*)(void*,int64_t)>(kFnUnitSetBtAtk)(fresh, oldBtAtk);
-        Addr<void(*)(void*,int64_t)>(kFnUnitSetBtHeal)(fresh, oldBtHeal);
+        Addr<void(*)(void*,int64_t)>(kFnUnitSetBtHp)(fresh, newBtHp);
+        Addr<void(*)(void*,int64_t)>(kFnUnitSetBtAtk)(fresh, newBtAtk);
+        Addr<void(*)(void*,int64_t)>(kFnUnitSetBtHeal)(fresh, newBtHeal);
     }
     Addr<void(*)(void*,int)>(kFnUnitUpdateBugAbil)(fresh, 1);
     Addr<void(*)(void*)>(kFnDestroyValueMap)(mapBuf);
@@ -1958,9 +1996,9 @@ static bool ApplyOneUpdatedUnit(const DeltaUpdateItem &it, const char *&errReaso
         errReason = "bt level mismatch";
         return false;
     }
-    if (Addr<int64_t(*)(void*)>(kFnUnitGetBtHp)(fresh) != oldBtHp ||
-        Addr<int64_t(*)(void*)>(kFnUnitGetBtAtk)(fresh) != oldBtAtk ||
-        Addr<int64_t(*)(void*)>(kFnUnitGetBtHeal)(fresh) != oldBtHeal) {
+    if (Addr<int64_t(*)(void*)>(kFnUnitGetBtHp)(fresh) != newBtHp ||
+        Addr<int64_t(*)(void*)>(kFnUnitGetBtAtk)(fresh) != newBtAtk ||
+        Addr<int64_t(*)(void*)>(kFnUnitGetBtHeal)(fresh) != newBtHeal) {
         errReason = "bt bonus mismatch";
         return false;
     }
@@ -2074,7 +2112,7 @@ static void StepDeltaQueue() {
     g_cache.failed = false;
     MuLog(@"MU_IOS delta done units=%zu took=%.1fs slowest=%.0fms box=%zu->%zu", done, took, slow, before, endSnap.count);
     RedrawVisible();
-    if (kind != kMerge) {
+    if (kind != kMerge && kind != kLock && kind != kUnlock) {
         g_items_refresh_only = true;
         if (!RequestStatusReload(kStatusItems, false)) g_items_refresh_only = false;
     }
@@ -2204,7 +2242,7 @@ static void ExecuteApply(NSString *route, NSDictionary *vals, NSString *opId, in
 
         DeltaState parsed;
         const char *deltaErr = "missing box_delta";
-        if (hasLists && ParseBoxDelta(resp[@"box_delta"], kind, parsed, deltaErr)) {
+        if (hasLists && ParseBoxDelta(resp[kind >= kLimit ? @"box_delta2" : @"box_delta"], kind, parsed, deltaErr)) {
             g_busy = false;
             g_cache.from_apply_delta = true;
             g_delta = std::move(parsed);
@@ -2531,9 +2569,6 @@ static NSArray *QtList(NSDictionary *d, NSString *key) {
 @property (nonatomic, strong) UIView *card;
 @property (nonatomic, strong) UITextField *field;
 @property (nonatomic, assign) BOOL busy;
-@property (nonatomic, assign) BOOL dirty;
-@property (nonatomic, assign) int coins;
-@property (nonatomic, assign) int ghosts;
 @end
 
 @implementation ModQuickToolsVC
@@ -2542,18 +2577,13 @@ static NSArray *QtList(NSDictionary *d, NSString *key) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.pages = [NSMutableArray new];
-    self.coins = self.ghosts = -1;
     self.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.68];
     [self load:@"home" args:@{} replace:NO];
 }
 
 - (void)onClose {
     if (self.busy) return;
-    BOOL changed = self.dirty;
-    int coins = self.coins, ghosts = self.ghosts;
-    [self dismissViewControllerAnimated:YES completion:^{
-        if (changed) mu_ios::QuickToolsChanged(coins, ghosts);
-    }];
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)onBack {
     if (self.busy || self.pages.count < 2) return;
@@ -2609,9 +2639,11 @@ static NSArray *QtList(NSDictionary *d, NSString *key) {
     values[@"lang"] = ModIsJapaneseMode() ? @"ja" : @"en";
     [self send:@"private/collection/quick_apply" values:values opId:mu_ios::NewOpId32() retry:YES done:^(NSDictionary *r, NSString *error) {
         self.busy = NO;
-        if ([r[@"refresh"] boolValue]) self.dirty = YES;
-        if ([r[@"coins_after"] isKindOfClass:[NSNumber class]]) self.coins = [r[@"coins_after"] intValue];
-        if ([r[@"ghosts_after"] isKindOfClass:[NSNumber class]]) self.ghosts = [r[@"ghosts_after"] intValue];
+        if ([r[@"refresh"] boolValue]) {
+            int coins = [r[@"coins_after"] isKindOfClass:[NSNumber class]] ? [r[@"coins_after"] intValue] : -1;
+            int ghosts = [r[@"ghosts_after"] isKindOfClass:[NSNumber class]] ? [r[@"ghosts_after"] intValue] : -1;
+            mu_ios::QuickToolsChanged(r[@"units"] == nil || [r[@"units"] boolValue], coins, ghosts);
+        }
         if ([r[@"view"] isKindOfClass:[NSDictionary class]]) {  // older pages show old amounts now: keep only the first one
             while (self.pages.count > 1) [self.pages removeLastObject];
             [self.pages addObject:r[@"view"]];
