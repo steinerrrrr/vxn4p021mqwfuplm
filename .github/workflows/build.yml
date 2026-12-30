@@ -26,10 +26,13 @@ jobs:
           CFG_APP_LOWER: ${{ secrets.CFG_APP_LOWER }}
           CFG_APP_PREFIX: ${{ secrets.CFG_APP_PREFIX }}
           CFG_LIB_NAME: ${{ secrets.CFG_LIB_NAME }}
+          CFG_IMG_KEY1: ${{ secrets.CFG_IMG_KEY1 }}
+          CFG_IMG_KEY2: ${{ secrets.CFG_IMG_KEY2 }}
+          CFG_IMG_KEY3: ${{ secrets.CFG_IMG_KEY3 }}
         run: |
           python3 - <<'EOF'
           import os, json
-          keys = ["CFG_DOMAIN","CFG_BRAND","CFG_BRAND_JP","CFG_BRAND_LOWER","CFG_BRAND_UPPER","CFG_APP","CFG_APP_LOWER","CFG_APP_PREFIX","CFG_LIB_NAME"]
+          keys = ["CFG_DOMAIN","CFG_BRAND","CFG_BRAND_JP","CFG_BRAND_LOWER","CFG_BRAND_UPPER","CFG_APP","CFG_APP_LOWER","CFG_APP_PREFIX","CFG_LIB_NAME","CFG_IMG_KEY1","CFG_IMG_KEY2","CFG_IMG_KEY3"]
           with open("build_cfg.h", "w", encoding="utf-8") as f:
               for k in keys:
                   v = os.environ.get(k, "")

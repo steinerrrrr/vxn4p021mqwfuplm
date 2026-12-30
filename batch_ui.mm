@@ -2564,10 +2564,123 @@ static NSArray *QtList(NSDictionary *d, NSString *key) {
     return [d[key] isKindOfClass:[NSArray class]] ? d[key] : @[];
 }
 
-@interface ModQuickToolsVC : UIViewController <UITextFieldDelegate>
+
+// Pictures: parts of the game's own interface from the app, units, items and banners from the CDN (kept in the caches folder).
+static NSString *const kQtCdn = @"https://" CFG_DOMAIN "/cdn/assets/";
+static NSCache<NSString *, UIImage *> *QtCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSCache new];
+        cache.totalCostLimit = 20 << 20;
+    });
+    return cache;
+}
+static UIImage *QtDecode(NSData *raw) {  // the game mixes the first 0x500 bytes of its pictures with one of these
+    static const char *const kKeys[] = {CFG_IMG_KEY1, CFG_IMG_KEY2, CFG_IMG_KEY3};
+    static const uint8_t kPng[] = {0x89, 'P', 'N', 'G'};
+    if (raw.length < 16) return nil;
+    if (memcmp(raw.bytes, kPng, 4) == 0) return [UIImage imageWithData:raw];
+    for (const char *key : kKeys) {
+        NSMutableData *d = [raw mutableCopy];
+        uint8_t *b = (uint8_t *)d.mutableBytes;
+        size_t n = strlen(key) / 2;
+        auto hex = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        for (size_t i = 0; i < d.length && i < 0x500; i++) b[i] ^= (uint8_t)(hex(key[i % n * 2]) * 16 + hex(key[i % n * 2 + 1]));
+        if (memcmp(b, kPng, 4) == 0) return [UIImage imageWithData:d];
+    }
+    return nil;
+}
+static UIImage *QtPart(NSString *name) {
+    static NSMutableDictionary<NSString *, UIImage *> *parts;
+    if (!parts) parts = [NSMutableDictionary new];
+    if (name.length == 0 || [name containsString:@"/"] || [name containsString:@"."]) return nil;
+    UIImage *img = parts[name];
+    if (!img) {
+        NSString *path = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:[NSString stringWithFormat:@"SpriteStudio2/UI/99_parts/png/%@.png", name]];
+        img = QtDecode([NSData dataWithContentsOfFile:path]);
+        if (img) parts[name] = img;
+    }
+    return img;
+}
+// A button or title plate: the ends keep their shape, only the middle stretches.
+static UIImage *QtPlate(NSString *name, CGFloat cap, CGFloat height) {
+    UIImage *img = QtPart(name);
+    if (!img || height <= 0) return nil;
+    CGFloat k = height / img.size.height;
+    CGSize size = CGSizeMake(ceil(img.size.width * k), height);
+    UIImage *small = [[[UIGraphicsImageRenderer alloc] initWithSize:size] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+        (void)c;
+        [img drawInRect:CGRectMake(0, 0, size.width, size.height)];
+    }];
+    return [small resizableImageWithCapInsets:UIEdgeInsetsMake(0, ceil(cap * k), 0, ceil(cap * k)) resizingMode:UIImageResizingModeStretch];
+}
+static UIImageView *QtBox(CGRect frame, uint32_t top, uint32_t bottom, uint32_t edge, CGFloat radius) {
+    UIImage *shade = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(4, 32)] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+        (void)c;
+        for (int i = 0; i < 32; i++) {
+            uint32_t rgb = 0;
+            for (int s = 0; s <= 16; s += 8) rgb |= (uint32_t)(((top >> s & 255) * (31 - i) + (bottom >> s & 255) * i) / 31) << s;
+            [QtColor(rgb) setFill];
+            UIRectFill(CGRectMake(0, i, 4, 1));
+        }
+    }];
+    UIImageView *v = [[UIImageView alloc] initWithFrame:frame];
+    v.image = shade;
+    v.contentMode = UIViewContentModeScaleToFill;
+    v.clipsToBounds = YES;
+    v.layer.cornerRadius = radius;
+    v.layer.borderWidth = 1.5;
+    v.layer.borderColor = QtColor(edge).CGColor;
+    return v;
+}
+
+// A picture that only loads near the visible part of the page and lets go of it further away.
+@interface ModQtPic : UIImageView
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, assign) BOOL near;
+@end
+@implementation ModQtPic
+- (void)setNear:(BOOL)near {
+    if (_near == near) return;
+    _near = near;
+    if (!near) { self.image = nil; return; }
+    NSString *path = self.path;
+    if (path.length == 0 || [path containsString:@".."]) return;
+    UIImage *ready = [QtCache() objectForKey:path];
+    if (ready) { self.image = ready; return; }
+    __weak ModQtPic *me = self;
+    void (^show)(UIImage *) = ^(UIImage *img) {
+        if (!img) return;
+        [QtCache() setObject:img forKey:path cost:(NSUInteger)(img.size.width * img.size.height * 4)];
+        dispatch_async(dispatch_get_main_queue(), ^{ if (me.near) me.image = img; });
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *dir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"quick_tools"];
+        NSString *file = [dir stringByAppendingPathComponent:[path stringByReplacingOccurrencesOfString:@"/" withString:@"_"]];
+        NSData *saved = [NSData dataWithContentsOfFile:file];
+        UIImage *old = saved ? QtDecode(saved) : nil;
+        if (old) { show(old); return; }
+        NSURL *url = [NSURL URLWithString:[kQtCdn stringByAppendingString:path]];
+        if (!url) return;
+        [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            if (err || ![resp isKindOfClass:[NSHTTPURLResponse class]] || ((NSHTTPURLResponse *)resp).statusCode != 200) return;
+            UIImage *img = QtDecode(data);
+            if (!img) return;
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            [data writeToFile:file atomically:YES];
+            show(img);
+        }] resume];
+    });
+}
+@end
+
+@interface ModQuickToolsVC : UIViewController <UITextFieldDelegate, UIScrollViewDelegate>
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *pages;
 @property (nonatomic, strong) UIView *card;
 @property (nonatomic, strong) UITextField *field;
+@property (nonatomic, strong) UIScrollView *scroll;
+@property (nonatomic, strong) NSMutableArray<ModQtPic *> *pics;
 @property (nonatomic, assign) BOOL busy;
 @end
 
@@ -2670,57 +2783,270 @@ static NSArray *QtList(NSDictionary *d, NSString *key) {
     l.frame = CGRectMake(0, 0, width, ceil(fit.height));
     return l;
 }
-- (UIButton *)button:(NSString *)title frame:(CGRect)frame color:(UIColor *)color action:(SEL)action {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+- (UIButton *)button:(NSString *)title frame:(CGRect)frame plate:(NSString *)plate cap:(CGFloat)cap action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.frame = frame;
-    b.backgroundColor = QtColor(0x1E293B);
-    b.layer.cornerRadius = 8;
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    UIImage *back = QtPlate(plate, cap, frame.size.height);
+    if (back) {
+        [b setBackgroundImage:back forState:UIControlStateNormal];
+    } else {
+        b.backgroundColor = QtColor(0x0E5F73);
+        b.layer.cornerRadius = 8;
+    }
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:(frame.size.height > 44 ? 16 : 13)];
     b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.6;
+    b.titleLabel.shadowOffset = CGSizeMake(0, 1);
+    b.titleEdgeInsets = UIEdgeInsetsMake(0, 8, 2, 8);
     [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:color forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [b setTitleShadowColor:QtColor(0x33200A) forState:UIControlStateNormal];
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return b;
+}
+
+- (UIImageView *)put:(UIImage *)img in:(UIView *)v frame:(CGRect)f {
+    if (!img) return nil;
+    UIImageView *i = [[UIImageView alloc] initWithFrame:f];
+    i.image = img;
+    i.contentMode = UIViewContentModeScaleAspectFit;
+    [v addSubview:i];
+    return i;
+}
+- (ModQtPic *)net:(NSString *)path in:(UIView *)v frame:(CGRect)f {
+    ModQtPic *i = [[ModQtPic alloc] initWithFrame:f];
+    i.path = path;
+    i.contentMode = UIViewContentModeScaleAspectFit;
+    [v addSubview:i];
+    [self.pics addObject:i];
+    return i;
+}
+
+// One unit (frame, face, stars, colour, OWNED), item or interface picture, with an amount in the corner.
+- (void)icon:(NSDictionary *)o in:(UIView *)parent x:(CGFloat)x y:(CGFloat)y size:(CGFloat)w {
+    if (![o isKindOfClass:[NSDictionary class]]) return;
+    UIView *v = [[UIView alloc] initWithFrame:CGRectMake(x, y, w, w)];
+    v.userInteractionEnabled = NO;
+    [parent addSubview:v];
+    NSString *kind = QtText(o, @"kind"), *img = QtText(o, @"img"), *amount = QtText(o, @"n");
+    CGRect all = CGRectMake(0, 0, w, w);
+    if ([kind isEqualToString:@"unit"]) {
+        int rare = [o[@"rare"] isKindOfClass:[NSNumber class]] ? [o[@"rare"] intValue] : 1;
+        rare = rare < 1 ? 1 : rare > 6 ? 6 : rare;
+        [self put:QtPart([NSString stringWithFormat:@"pl_iconbase_00%d", rare < 2 ? 0 : rare - 2]) in:v frame:all];
+        [self net:img in:v frame:CGRectMake(w * 0.08, w * 0.08, w * 0.84, w * 0.84)];
+        [self put:QtPart([NSString stringWithFormat:@"img_star_00%d", rare - 1]) in:v frame:all];
+        NSString *color = QtText(o, @"color");
+        int c = [color isEqualToString:@"red"] ? 0 : [color isEqualToString:@"blue"] ? 1 : [color isEqualToString:@"green"] ? 2 : [color isEqualToString:@"yellow"] ? 3 : -1;
+        if (c >= 0) [self put:QtPart([NSString stringWithFormat:@"ico_type_001_00%d", c]) in:v frame:CGRectMake(0, 0, w * 0.32, w * 0.32)];
+    } else if ([kind isEqualToString:@"ui"]) {
+        [self put:QtPart(img) in:v frame:all];
+    } else {  // items have a wide empty border: draw them larger
+        [self net:img in:v frame:CGRectMake(-w * 0.11, -w * 0.11, w * 1.22, w * 1.22)];
+    }
+    if ([o[@"own"] isKindOfClass:[NSNumber class]] && [o[@"own"] boolValue]) [self put:QtPart(@"ico_possession_000") in:v frame:CGRectMake(0, w * 0.6, w * 0.54, w * 0.4)];
+    if (amount.length > 0) {
+        UILabel *l = [self label:amount size:w * 0.2 color:UIColor.whiteColor bold:YES width:w];
+        CGFloat need = [l sizeThatFits:CGSizeMake(1000, 100)].width + w * 0.14, lw = MIN(MAX(need, w * 0.3), w * 1.1);
+        l.frame = CGRectMake(w - lw, w * 0.74, lw, w * 0.27);
+        l.textAlignment = NSTextAlignmentCenter;
+        l.adjustsFontSizeToFitWidth = YES;
+        l.backgroundColor = QtColor(0xC21D10);
+        l.layer.cornerRadius = w * 0.12;
+        l.layer.borderWidth = 1.5;
+        l.layer.borderColor = UIColor.whiteColor.CGColor;
+        l.clipsToBounds = YES;
+        [v addSubview:l];
+    }
+}
+- (CGFloat)icons:(NSArray *)list in:(UIView *)v x:(CGFloat)x y:(CGFloat)y size:(CGFloat)size {
+    NSUInteger n = 0;
+    for (NSDictionary *o in list) {
+        if (n == 6) break;
+        [self icon:o in:v x:x + n++ * (size + 6) y:y size:size];
+    }
+    return n > 0 ? size : 0;
+}
+// 580 x 170 unless the name says otherwise (..._700x394.png).
+- (CGFloat)bannerHeight:(NSString *)path width:(CGFloat)w {
+    int a = 0, b = 0;
+    for (const char *c = strchr(path.UTF8String ?: "", '_'); c; c = strchr(c + 1, '_'))
+        if (sscanf(c, "_%dx%d", &a, &b) == 2 && a >= 100 && b >= 10) return floor(w * MIN(0.6, (double)b / a));
+    return floor(w * 170 / 580);
+}
+- (void)banner:(NSString *)path in:(UIView *)v frame:(CGRect)f {
+    ModQtPic *b = [self net:path in:v frame:f];
+    b.backgroundColor = [QtColor(0x5A2D0C) colorWithAlphaComponent:0.13];
+    b.clipsToBounds = YES;
+    b.layer.cornerRadius = 7;
+}
+
+- (void)showPictures {
+    CGFloat top = self.scroll.contentOffset.y, h = self.scroll.bounds.size.height;
+    for (ModQtPic *v in self.pics) {
+        CGRect r = [v convertRect:v.bounds toView:self.scroll];
+        v.near = r.origin.y + r.size.height > top - h && r.origin.y < top + 2 * h;
+    }
+}
+- (void)scrollViewDidScroll:(UIScrollView *)sv { (void)sv; [self showPictures]; }
+
+// What the page is about: one large picture or a whole team. Returns its height.
+- (CGFloat)hero:(NSDictionary *)h pay:(NSArray *)pay in:(UIView *)parent y:(CGFloat)y width:(CGFloat)W {
+    UIImageView *box = QtBox(CGRectMake(0, y, W, 10), 0xFFE9A3, 0xE5B04E, 0xB98431, 11);
+    [parent addSubview:box];
+    BOOL pic = [h[@"icon"] isKindOfClass:[NSDictionary class]];
+    CGFloat x = pic ? 98 : 12, w = W - x - 12, t = 9;
+    UILabel *a = [self label:QtText(h, @"title") size:16 color:QtColor(0x5A2D0C) bold:YES width:w];
+    a.frame = CGRectMake(x, t, w, a.frame.size.height);
+    [box addSubview:a];
+    t += a.frame.size.height + 3;
+    CGFloat team = [self icons:QtList(h, @"icons") in:box x:x y:t + 3 size:54];
+    if (team > 0) t += team + 8;
+    if (QtText(h, @"text").length > 0) {
+        UILabel *b = [self label:QtText(h, @"text") size:12 color:QtColor(0x8A5A2C) bold:YES width:w];
+        b.frame = CGRectMake(x, t, w, b.frame.size.height);
+        [box addSubview:b];
+        t += b.frame.size.height + 3;
+    }
+    CGFloat cost = [self icons:pay in:box x:x y:t + 3 size:46];
+    if (cost > 0) t += cost + 6;
+    CGFloat H = MAX(t + 7, pic ? 94.0 : 0.0);
+    if (pic) [self icon:h[@"icon"] in:box x:10 y:(H - 78) * 0.5 size:78];
+    box.frame = CGRectMake(0, y, W, H);
+    return H;
+}
+
+// Results: four pictures per line. Returns the height.
+- (CGFloat)grid:(NSArray *)rows in:(UIView *)parent y:(CGFloat)y width:(CGFloat)W {
+    UIImageView *box = QtBox(CGRectMake(0, y, W, 10), 0xFFF6D8, 0xECD295, 0xB98431, 11);
+    [parent addSubview:box];
+    CGFloat cell = (W - 8) / 4, top = 9, tall = 0;
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        NSDictionary *r = rows[i];
+        if (![r isKindOfClass:[NSDictionary class]]) continue;
+        if (i % 4 == 0 && i > 0) { top += tall + 8; tall = 0; }
+        CGFloat x = 4 + cell * (i % 4), t = 65;
+        [self icon:r[@"icon"] in:box x:x + (cell - 62) * 0.5 y:top size:62];
+        NSString *name = QtText(r, @"name");
+        for (int k = 0; k < 2; k++) {
+            NSString *words = k ? QtText(r, @"tag") : name.length > 0 ? name : QtText(r, @"title");
+            if (words.length == 0) continue;
+            UILabel *l = [self label:words size:11 color:QtColor(k ? 0xD2320A : 0x5A2D0C) bold:YES width:cell - 4];
+            l.textAlignment = NSTextAlignmentCenter;
+            CGFloat lh = MIN(l.frame.size.height, 42.0);
+            l.frame = CGRectMake(x + 2, top + t, cell - 4, lh);
+            [box addSubview:l];
+            t += lh;
+        }
+        tall = MAX(tall, t);
+    }
+    box.frame = CGRectMake(0, y, W, top + tall + 9);
+    return top + tall + 9;
+}
+
+- (CGFloat)row:(NSDictionary *)r index:(NSUInteger)i in:(UIView *)parent y:(CGFloat)y width:(CGFloat)W {
+    BOOL opens = [r[@"go"] isKindOfClass:[NSDictionary class]], pic = [r[@"icon"] isKindOfClass:[NSDictionary class]], stamped = pic && [r[@"icon"][@"own"] isKindOfClass:[NSNumber class]] && [r[@"icon"][@"own"] boolValue];
+    NSString *tagText = stamped ? @"" : QtText(r, @"tag"), *sub = QtText(r, @"text"), *banner = QtText(r, @"banner");  // an owned unit already carries the OWNED stamp
+    NSArray *team = QtList(r, @"icons");
+    UIButton *line = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIImageView *box = QtBox(CGRectMake(0, 0, W, 10), 0xFFF6D8, 0xECD295, 0xB98431, 11);
+    [line addSubview:box];
+    CGFloat start = 6, size = banner.length > 0 ? 40 : 56;
+    if (banner.length > 0) {
+        CGFloat bw = W - 12, bh = [self bannerHeight:banner width:bw];
+        [self banner:banner in:box frame:CGRectMake(6, 6, bw, bh)];
+        start += bh + 3;
+    }
+    CGFloat x = pic ? 9 + size + 9 : 12, right = opens ? 28 : 10, tagW = tagText.length > 0 ? 76 : 0, w = W - x - right - tagW, t = start + 3;
+    UILabel *a = [self label:QtText(r, @"title") size:14 color:QtColor(0x5A2D0C) bold:YES width:w];
+    a.frame = CGRectMake(x, t, w, a.frame.size.height);
+    [box addSubview:a];
+    t += a.frame.size.height + 2;
+    if (team.count > 0) {
+        t += [self icons:team in:box x:x y:t + 3 size:54] + 5;
+    } else if (sub.length > 0) {
+        UILabel *b = [self label:sub size:12 color:QtColor(0x8A5A2C) bold:YES width:w];
+        b.frame = CGRectMake(x, t, w, b.frame.size.height);
+        [box addSubview:b];
+        t += b.frame.size.height + 2;
+    }
+    BOOL full = YES;
+    if ([r[@"bar"] isKindOfClass:[NSNumber class]]) {
+        CGFloat part = MIN(MAX([r[@"bar"] intValue], 0), 100) / 100.0;
+        full = part >= 1.0;
+        UIView *back = [[UIView alloc] initWithFrame:CGRectMake(x, t + 2, w, 9)], *fill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w * part, 9)];
+        back.backgroundColor = [QtColor(0x8A5A2C) colorWithAlphaComponent:0.33];
+        fill.backgroundColor = QtColor(full ? 0x5DBD33 : 0xF38E22);
+        back.layer.cornerRadius = 4.5;
+        back.clipsToBounds = YES;
+        [back addSubview:fill];
+        [box addSubview:back];
+        t += 13;
+    }
+    CGFloat h = MAX(t + 8, start + (pic ? size + 6 : 0)), mid = (start + h - 6) * 0.5;
+    if (pic) [self icon:r[@"icon"] in:box x:9 y:mid - size * 0.5 size:size];
+    if (tagW > 0) {
+        UILabel *tag = [self label:tagText size:12 color:QtColor(full ? 0x2B8A16 : 0xD2320A) bold:YES width:tagW];
+        tag.numberOfLines = 1;
+        tag.frame = CGRectMake(W - right - tagW + 4, mid - 10, tagW - 6, 20);
+        tag.textAlignment = NSTextAlignmentRight;
+        tag.adjustsFontSizeToFitWidth = YES;
+        tag.minimumScaleFactor = 0.6;
+        [box addSubview:tag];
+    }
+    if (opens) [self put:QtPart(@"ico_arrow_001") in:box frame:CGRectMake(W - 25, mid - 12, 16, 24)];
+    box.frame = CGRectMake(0, 0, W, h);
+    line.frame = CGRectMake(0, y, W, h);
+    line.tag = (NSInteger)i;
+    line.userInteractionEnabled = opens;
+    [line addTarget:self action:@selector(onRow:) forControlEvents:UIControlEventTouchUpInside];
+    [parent addSubview:line];
+    return h;
 }
 
 - (void)draw:(NSString *)wait {
     [self.card removeFromSuperview];
     self.field = nil;
+    self.scroll.delegate = nil;
+    self.pics = [NSMutableArray new];
     NSDictionary *p = self.pages.lastObject ?: @{};
     CGSize screen = self.view.bounds.size;
-    CGFloat W = MIN(screen.width - 24.0, 440.0), H = MIN(screen.height - 120.0, 640.0), inner = W - 28.0;
-    UIView *card = [[UIView alloc] initWithFrame:CGRectMake((screen.width - W) * 0.5, (screen.height - H) * 0.5, W, H)];
-    card.backgroundColor = QtColor(0x0F172A);
-    card.layer.cornerRadius = 16;
-    card.layer.borderWidth = 1.5;
-    card.layer.borderColor = QtColor(0x334155).CGColor;
+    CGFloat W = MIN(screen.width - 24.0, 440.0), H = MIN(screen.height - 120.0, 640.0), inner = W - 24.0;
+    UIImageView *card = QtBox(CGRectMake((screen.width - W) * 0.5, (screen.height - H) * 0.5, W, H), 0x7A4218, 0x4F270C, 0xE6B84A, 16);
+    card.userInteractionEnabled = YES;
     [self.view addSubview:card];
     self.card = card;
 
-    BOOL canBack = self.pages.count > 1;
-    if (canBack) [card addSubview:[self button:[self t:@"Back" ja:@"戻る"] frame:CGRectMake(14, 12, 60, 30) color:UIColor.whiteColor action:@selector(onBack)]];
+    UIImageView *bar = [[UIImageView alloc] initWithFrame:CGRectMake(12, 10, inner, 44)];
+    bar.image = QtPlate(@"pl_com_001", 60, 44);
+    [card addSubview:bar];
+    if (self.pages.count > 1) [card addSubview:[self button:[self t:@"Back" ja:@"戻る"] frame:CGRectMake(12, 13, 66, 38) plate:@"bt_com_001_002" cap:28 action:@selector(onBack)]];
     NSString *title = QtText(p, @"title");
-    UILabel *head = [[UILabel alloc] initWithFrame:CGRectMake(canBack ? 84 : 14, 12, W - (canBack ? 172 : 102), 30)];
+    UILabel *head = [[UILabel alloc] initWithFrame:CGRectMake(82, 10, W - 164, 42)];
     head.text = title.length > 0 ? title : [self t:@"Quick Tools" ja:@"クイックツール"];
     head.textColor = UIColor.whiteColor;
+    head.shadowColor = QtColor(0x5B0000);
+    head.shadowOffset = CGSizeMake(0, 1);
+    head.textAlignment = NSTextAlignmentCenter;
+    head.numberOfLines = 2;
     head.font = [UIFont boldSystemFontOfSize:16];
     head.adjustsFontSizeToFitWidth = YES;
     head.minimumScaleFactor = 0.6;
     [card addSubview:head];
-    [card addSubview:[self button:[self t:@"Close" ja:@"閉じる"] frame:CGRectMake(W - 80, 12, 66, 30) color:UIColor.whiteColor action:@selector(onClose)]];
+    [card addSubview:[self button:[self t:@"Close" ja:@"閉じる"] frame:CGRectMake(W - 78, 13, 66, 38) plate:@"bt_com_001_002" cap:28 action:@selector(onClose)]];
 
-    CGFloat top = 52.0;
+    CGFloat top = 62.0;
     if (wait) {
-        UILabel *w = [[UILabel alloc] initWithFrame:CGRectMake(14, top, inner, H - top - 14)];
+        UILabel *w = [[UILabel alloc] initWithFrame:CGRectMake(12, top, inner, H - top - 14)];
         w.text = wait;
         w.textAlignment = NSTextAlignmentCenter;
-        w.textColor = QtColor(0x94A3B8);
-        w.font = [UIFont systemFontOfSize:14];
+        w.textColor = QtColor(0xFFEEC0);
+        w.font = [UIFont boldSystemFontOfSize:14];
         [card addSubview:w];
         return;
     }
     if ([p[@"search"] boolValue] && p[@"at"]) {  // not on a page that came back after a change
-        UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(14, top, inner - 84, 34)];
+        UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(12, top, inner - 88, 38)];
         f.text = QtText(p, @"query");
         f.placeholder = [self t:@"Search by name" ja:@"名前で検索"];
         f.textColor = UIColor.blackColor;
@@ -2732,69 +3058,57 @@ static NSArray *QtList(NSDictionary *d, NSString *key) {
         f.delegate = self;
         [card addSubview:f];
         self.field = f;
-        [card addSubview:[self button:[self t:@"Search" ja:@"検索"] frame:CGRectMake(W - 14 - 76, top, 76, 34) color:UIColor.whiteColor action:@selector(onSearch)]];
-        top += 42.0;
+        [card addSubview:[self button:[self t:@"Search" ja:@"検索"] frame:CGRectMake(W - 12 - 82, top, 82, 38) plate:@"bt_com_001_002" cap:28 action:@selector(onSearch)]];
+        top += 46.0;
     }
 
-    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(14, top, inner, H - top - 12)];
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(12, top, inner, H - top - 12)];
     [card addSubview:scroll];
-    CGFloat y = 4.0;
-    NSString *note = QtText(p, @"note");
+    self.scroll = scroll;
+    CGFloat y = 0.0;
+    NSDictionary *hero = [p[@"hero"] isKindOfClass:[NSDictionary class]] ? p[@"hero"] : nil;
+    NSArray *rows = QtList(p, @"rows"), *buttons = QtList(p, @"buttons");
+    NSString *note = QtText(p, @"note"), *said = hero ? QtText(hero, @"text") : @"", *banner = QtText(p, @"banner");
+    if (banner.length > 0) {
+        CGFloat bh = [self bannerHeight:banner width:inner];
+        [self banner:banner in:scroll frame:CGRectMake(0, y, inner, bh)];
+        y += bh + 8;
+    }
+    if (hero) y += [self hero:hero pay:QtList(p, @"pay") in:scroll y:y width:inner] + 8;
+    if (hero && [note hasPrefix:said]) {  // already in the box above
+        note = [[note substringFromIndex:said.length] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@".。\n "]];
+    } else if (hero && buttons.count > 0) {
+        note = @"";
+    }
     if (note.length > 0) {
-        UILabel *l = [self label:note size:13 color:QtColor(0x94A3B8) bold:NO width:inner];
-        l.frame = CGRectMake(0, y, inner, l.frame.size.height);
+        UILabel *l = [self label:note size:13 color:QtColor(0xFFEEC0) bold:YES width:inner - 4];
+        l.frame = CGRectMake(2, y, inner - 4, l.frame.size.height);
         [scroll addSubview:l];
         y += l.frame.size.height + 8;
     }
-    NSArray *rows = QtList(p, @"rows"), *buttons = QtList(p, @"buttons");
-    for (NSUInteger i = 0; i < rows.count; i++) {
-        NSDictionary *r = rows[i];
-        if (![r isKindOfClass:[NSDictionary class]]) continue;
-        BOOL opens = [r[@"go"] isKindOfClass:[NSDictionary class]];
-        NSString *tagText = QtText(r, @"tag"), *sub = QtText(r, @"text");
-        CGFloat tagW = tagText.length > 0 ? 82.0 : 0.0, words = inner - 24 - tagW;
-        UILabel *a = [self label:QtText(r, @"title") size:14 color:(opens ? QtColor(0xF5C542) : UIColor.whiteColor) bold:YES width:words];
-        UILabel *b = sub.length > 0 ? [self label:sub size:12 color:QtColor(0x94A3B8) bold:NO width:words] : nil;
-        CGFloat h = 18 + a.frame.size.height + (b ? b.frame.size.height + 2 : 0);
-        UIButton *line = [self button:@"" frame:CGRectMake(0, y, inner, h) color:UIColor.whiteColor action:@selector(onRow:)];
-        line.tag = (NSInteger)i;
-        line.userInteractionEnabled = opens;
-        a.frame = CGRectMake(12, 9, words, a.frame.size.height);
-        [line addSubview:a];
-        if (b) {
-            b.frame = CGRectMake(12, 11 + a.frame.size.height, words, b.frame.size.height);
-            [line addSubview:b];
-        }
-        if (tagW > 0) {
-            UILabel *tag = [[UILabel alloc] initWithFrame:CGRectMake(inner - 12 - tagW, 0, tagW, h)];
-            tag.text = tagText;
-            tag.textAlignment = NSTextAlignmentRight;
-            tag.textColor = QtColor(0x4ADE80);
-            tag.font = [UIFont boldSystemFontOfSize:11];
-            tag.adjustsFontSizeToFitWidth = YES;
-            tag.minimumScaleFactor = 0.6;
-            [line addSubview:tag];
-        }
-        [scroll addSubview:line];
-        y += h + 6;
+    if ([p[@"grid"] isKindOfClass:[NSNumber class]] && [p[@"grid"] boolValue]) {
+        if (rows.count > 0) y += [self grid:rows in:scroll y:y width:inner] + 8;
+    } else {
+        for (NSUInteger i = 0; i < rows.count; i++)
+            if ([rows[i] isKindOfClass:[NSDictionary class]]) y += [self row:rows[i] index:i in:scroll y:y width:inner] + 6;
     }
     for (NSUInteger i = 0; i < buttons.count; i++) {
         if (![buttons[i] isKindOfClass:[NSDictionary class]]) continue;
-        UIButton *b = [self button:QtText(buttons[i], @"label") frame:CGRectMake(0, y, inner, 44) color:QtColor(0x38BDF8) action:@selector(onButton:)];
+        UIButton *b = [self button:QtText(buttons[i], @"label") frame:CGRectMake(0, y, inner, 52) plate:(i == 0 ? @"bt_com_002_003" : @"bt_com_004") cap:40 action:@selector(onButton:)];
         b.tag = (NSInteger)i;
-        b.layer.borderWidth = 1.0;
-        b.layer.borderColor = QtColor(0x38BDF8).CGColor;
         [scroll addSubview:b];
-        y += 52;
+        y += 60;
     }
     NSString *empty = QtText(p, @"empty");
     if (rows.count == 0 && buttons.count == 0 && empty.length > 0) {
-        UILabel *l = [self label:empty size:14 color:UIColor.whiteColor bold:NO width:inner];
+        UILabel *l = [self label:empty size:14 color:UIColor.whiteColor bold:YES width:inner];
         l.frame = CGRectMake(0, y + 12, inner, l.frame.size.height);
         [scroll addSubview:l];
         y += l.frame.size.height + 24;
     }
     scroll.contentSize = CGSizeMake(inner, y);
+    scroll.delegate = self;
+    [self showPictures];
 }
 
 - (void)onRow:(UIButton *)b {
